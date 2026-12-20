@@ -1,0 +1,71 @@
+name: Daily backup to hola-tfb
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-backup-to-hola
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.repository == 'doc-tfb/legal-growth' && github.ref == 'refs/heads/iris/initial-scaffold-20261120'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Copy and verify branches, tags and daily snapshot
+        shell: bash
+        env:
+          SOURCE_TOKEN: ${{ github.token }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          : "${BACKUP_TOKEN:?Falta configurar BACKUP_TOKEN}"
+          today=$(date -u +%F)
+          cutoff=$(date -u -d "$today -13 days" +%F)
+          snapshot="refs/heads/snapshot-$today"
+          dest="https://x-access-token:$BACKUP_TOKEN@github.com/hola-tfb/legal-growth.git"
+
+          git clone --bare "https://x-access-token:$SOURCE_TOKEN@github.com/doc-tfb/legal-growth.git" backup.git
+          cd backup.git
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags > "$RUNNER_TEMP/source-refs"
+          head=$(git rev-parse refs/heads/iris/initial-scaffold-20261120)
+          if awk '$2 ~ /^refs\/heads\/snapshot-[0-9]{4}-[0-9]{2}-[0-9]{2}$/ {found=1} END {exit !found}' "$RUNNER_TEMP/source-refs"; then
+            echo "::error::El origen contiene una rama reservada para snapshots."
+            exit 1
+          fi
+          git push --atomic "$dest" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' "+$head:$snapshot"
+
+          git ls-remote --refs --heads --tags "$dest" > "$RUNNER_TEMP/destination-refs"
+          printf '%s\t%s\n' "$head" "$snapshot" >> "$RUNNER_TEMP/source-refs"
+          if ! awk 'NR == FNR {remote[$2]=$1; next} remote[$2] != $1 {print "Ref sin verificar:", $2; failed=1} END {exit failed}' \
+            "$RUNNER_TEMP/destination-refs" "$RUNNER_TEMP/source-refs"; then
+            echo "::error::Falló la verificación del espejo."
+            exit 1
+          fi
+          echo "Snapshot $snapshot verificado en $head."
+
+          # Los refs ajenos al patrón de snapshots se preservan.
+          delete_refs=()
+          while read -r sha ref; do
+            [[ "$ref" =~ ^refs/heads/snapshot-([0-9]{4}-[0-9]{2}-[0-9]{2})$ ]] || continue
+            day=${BASH_REMATCH[1]}
+            normalized=$(date -u -d "$day" +%F 2>/dev/null) || continue
+            if [[ "$normalized" == "$day" && "$day" < "$cutoff" ]]; then
+              delete_refs+=(":$ref")
+            fi
+          done < "$RUNNER_TEMP/destination-refs"
+          if (( ${#delete_refs[@]} )); then
+            git push --atomic "$dest" "${delete_refs[@]}"
+          fi
+
+          git ls-remote --refs --heads "$dest" 'refs/heads/snapshot-*' > "$RUNNER_TEMP/snapshot-refs"
+          for offset in {0..13}; do
+            day=$(date -u -d "$today -$offset days" +%F)
+            if ! awk -v ref="refs/heads/snapshot-$day" '$2 == ref {found=1} END {exit !found}' "$RUNNER_TEMP/snapshot-refs"; then
+              echo "::warning::Falta el snapshot de $day."
+            fi
+          done
