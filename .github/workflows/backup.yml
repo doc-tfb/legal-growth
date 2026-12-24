@@ -1,0 +1,81 @@
+name: Daily backup to hola-tfb
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - 'iris/initial-scaffold-20261120'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-to-hola-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.repository_owner == 'doc-tfb' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror and independently verify refs
+        shell: bash
+        env:
+          SOURCE_TOKEN: ${{ github.token }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : "${BACKUP_TOKEN:?Falta configurar BACKUP_TOKEN}"
+          : "${SOURCE_TOKEN:?Falta token de origen}"
+          : "${DEFAULT_BRANCH:?Falta rama por defecto}"
+          [[ "$SOURCE_REPO" == doc-tfb/* && "${SOURCE_REPO#*/}" != */* ]]
+          name="${SOURCE_REPO#*/}"
+          target="hola-tfb/$name"
+          today=$(date -u +%F)
+          snapshot="refs/heads/snapshot-$today"
+          # Validar la privacidad y permisos antes de transferir código.
+          info=$(printf 'header = "Authorization: Bearer %s"\n' "$BACKUP_TOKEN" |
+            curl --config - --fail --silent --show-error \
+              -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$target")
+          jq -e --arg target "$target" \
+            '.full_name == $target and .private == true and .permissions.push == true' \
+            <<<"$info" >/dev/null || { echo "::error::Destino no privado o sin permiso: $target"; exit 1; }
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cat >"$work/askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf 'x-access-token\n' ;;
+            *Password*) printf '%s\n' "$TFB_GIT_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 700 "$work/askpass"
+          export GIT_ASKPASS="$work/askpass" GIT_TERMINAL_PROMPT=0
+          export LC_ALL=C
+          src="https://github.com/$SOURCE_REPO.git"
+          dst="https://github.com/$target.git"
+          TFB_GIT_TOKEN="$SOURCE_TOKEN" git -c credential.helper= clone --bare "$src" "$work/repo.git"
+          cd "$work/repo.git"
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags >"$work/source"
+          if grep -Eq 'refs/heads/snapshot-[0-9]{4}-[0-9]{2}-[0-9]{2}$' "$work/source"; then
+            echo "::error::El origen usa el namespace reservado de snapshots."; exit 1
+          fi
+          head=$(git rev-parse --verify "refs/heads/$DEFAULT_BRANCH")
+          specs=('+refs/heads/*:refs/heads/*' "+$head:$snapshot")
+          if grep -q $'\trefs/tags/' "$work/source"; then
+            specs+=('+refs/tags/*:refs/tags/*')
+          fi
+          # Push atómico. No prune ni eliminación de refs: preservar copias existentes.
+          TFB_GIT_TOKEN="$BACKUP_TOKEN" git -c credential.helper= push --atomic "$dst" "${specs[@]}"
+          TFB_GIT_TOKEN="$BACKUP_TOKEN" git -c credential.helper= ls-remote --refs --heads --tags "$dst" >"$work/destination"
+          printf '%s\t%s\n' "$head" "$snapshot" >>"$work/source"
+          awk 'FILENAME==ARGV[1] {remote[$2]=$1; next} remote[$2] != $1 {print "Ref no coincide:",$2; failed=1} END{exit failed}' \
+            "$work/destination" "$work/source"
+          echo "Verificado: $target, ramas y tags de origen + $snapshot ($head)"
+          echo "### Copia verificada: $target — $today" >> "$GITHUB_STEP_SUMMARY"
